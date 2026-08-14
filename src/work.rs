@@ -10,9 +10,9 @@
 //! 4. **Single focus** — bring Zed to the foreground (restoring it from
 //!    the minimized launch), then inject.
 //!
-//! The exact keystrokes (toggle binding, quick-paste binding, send key)
-//! come from the launcher's resolved plan — see [`InjectKeys`] — so the
-//! worker never re-reads the user's config.
+//! The exact keystrokes (toggle binding, new-thread binding, quick-paste
+//! binding, send key) come from the launcher's resolved plan — see
+//! [`InjectKeys`] — so the worker never re-reads the user's config.
 
 use std::path::Path;
 use std::thread::sleep;
@@ -34,6 +34,10 @@ pub struct InjectKeys {
     pub ctrl_enter: bool,
     /// `agent::ToggleFocus` binding (the user's custom binding if any).
     pub toggle: Vec<u16>,
+    /// `agent::NewThread` binding, pressed right after the focus toggle
+    /// when handoff is on.  Empty means plain send: the message continues
+    /// the original sender's conversation.
+    pub new_thread: Vec<u16>,
     /// Paste binding, pressed in Normal mode: `ctrl-v` normally;
     /// `shift-insert` in Vim; `shift-r` in Helix (the fork's quick-paste
     /// keys — both read the Windows clipboard via `editor::Paste`).
@@ -41,6 +45,10 @@ pub struct InjectKeys {
 }
 
 /// Inject `message` into the Agent Panel.
+///
+/// In handoff mode (`keys.new_thread` non-empty) the `agent::NewThread`
+/// binding is pressed before the paste, so the message starts a NEW agent
+/// session instead of reaching the original sender.
 ///
 /// Returns `true` on success.
 pub fn inject(
@@ -131,6 +139,13 @@ pub fn inject(
         log.info(&format!("sending agent::ToggleFocus  ({:?})", keys.toggle));
         win32::send_combo(&keys.toggle);
         sleep(Duration::from_millis(1600));
+        // Handoff: open a fresh agent session BEFORE pasting, so the message
+        // starts a new thread instead of reaching the original sender.
+        if !keys.new_thread.is_empty() {
+            log.info(&format!("sending agent::NewThread  ({:?})", keys.new_thread));
+            win32::send_combo(&keys.new_thread);
+            sleep(Duration::from_millis(1600));
+        }
         // Paste — in Normal mode: Vim/Helix quick-paste keys read the
         // Windows clipboard directly, no insert-mode detour needed.
         log.info(&format!("sending paste  ({:?})", keys.paste));

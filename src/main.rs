@@ -212,6 +212,17 @@ struct Args {
     #[arg(long)]
     paste_keys: Option<String>,
 
+    /// Handoff mode: deliver the message to a NEW agent session instead of
+    /// the original sender (presses the agent::NewThread binding before
+    /// pasting, so the message starts a fresh thread).
+    #[arg(long)]
+    handoff: bool,
+
+    /// agent::NewThread keybinding override, e.g. "ctrl-n" (default:
+    /// inferred from keymap.json, else Zed's ctrl-n).
+    #[arg(long)]
+    new_thread_keys: Option<String>,
+
     /// The message to inject (all remaining arguments joined with spaces).
     /// Defaults to "continue".
     #[arg(num_args = 0.., allow_hyphen_values = true)]
@@ -248,8 +259,10 @@ impl Args {
 struct InjectPlan {
     mode: zed::EditorMode,
     ctrl_enter: bool,
+    handoff: bool,
     toggle_binding: String,
     paste_binding: String,
+    new_thread_binding: String,
 }
 
 fn plan_inject(args: &Args) -> InjectPlan {
@@ -258,12 +271,14 @@ fn plan_inject(args: &Args) -> InjectPlan {
     InjectPlan {
         mode,
         ctrl_enter: args.send_key().unwrap_or(cfg.ctrl_enter_to_send),
+        handoff: args.handoff,
         toggle_binding: args.toggle_keys.clone().unwrap_or(cfg.toggle_binding),
         paste_binding: args
             .paste_keys
             .clone()
             .or(cfg.paste_binding)
             .unwrap_or_else(|| mode.default_paste_binding()),
+        new_thread_binding: args.new_thread_keys.clone().unwrap_or(cfg.new_thread_binding),
     }
 }
 
@@ -276,10 +291,18 @@ fn worker_keys(args: &Args) -> work::InjectKeys {
         .paste_keys
         .clone()
         .unwrap_or_else(|| mode.default_paste_binding());
+    let new_thread_binding = args.new_thread_keys.clone().unwrap_or_else(|| "ctrl-n".into());
     work::InjectKeys {
         ctrl_enter: args.send_key().unwrap_or(false),
         toggle: zed::binding_to_vk(&toggle_binding, "ctrl-shift-/"),
         paste: zed::binding_to_vk(&paste_binding, &mode.default_paste_binding()),
+        // Handoff: press NewThread before the paste; empty means the message
+        // goes to the original sender (plain send).
+        new_thread: if args.handoff {
+            zed::binding_to_vk(&new_thread_binding, "ctrl-n")
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -381,6 +404,12 @@ fn run_launcher(args: &Args) {
         plan.mode, plan.toggle_binding, plan.paste_binding,
     ));
     cmdline.push_str(if plan.ctrl_enter { " --send-ctrl-enter" } else { " --send-enter" });
+    if plan.handoff {
+        cmdline.push_str(&format!(
+            " --handoff --new-thread-keys \"{}\"",
+            plan.new_thread_binding,
+        ));
+    }
     // The restarted Zed must land in *this* session's project.  Zed's
     // default `restore_on_startup = last_session` may bring a different
     // window to the front when several projects are open, so the
@@ -438,6 +467,14 @@ fn run_launcher(args: &Args) {
             );
             println!("zed-reload: toggle    -> {}", plan.toggle_binding);
             println!("zed-reload: paste     -> {}", plan.paste_binding);
+            println!(
+                "zed-reload: handoff   -> {}",
+                if plan.handoff {
+                    format!("new agent session (new-thread: {})", plan.new_thread_binding)
+                } else {
+                    "original sender".into()
+                },
+            );
             match &project {
                 Some(p) => println!("zed-reload: project -> {p}"),
                 None => println!("zed-reload: project -> (session restore)"),
@@ -498,7 +535,7 @@ fn run_worker(args: &Args) -> i32 {
     // `plan_inject`); a standalone worker falls back to Zed defaults.
     let keys = worker_keys(args);
     log.info(&format!(
-        "mode={} toggle={} paste={} send={}",
+        "mode={} toggle={} paste={} new-thread={} send={}",
         args.mode.unwrap_or(zed::EditorMode::Normal),
         args.toggle_keys.clone().unwrap_or_else(|| "ctrl-shift-/".into()),
         args.paste_keys.clone().unwrap_or_else(|| {
@@ -506,6 +543,11 @@ fn run_worker(args: &Args) -> i32 {
                 .unwrap_or(zed::EditorMode::Normal)
                 .default_paste_binding()
         }),
+        if keys.new_thread.is_empty() {
+            "(none — original sender)".into()
+        } else {
+            args.new_thread_keys.clone().unwrap_or_else(|| "ctrl-n".into())
+        },
         if keys.ctrl_enter { "ctrl+enter" } else { "enter" },
     ));
 
@@ -614,6 +656,12 @@ fn run_check(args: &Args) -> i32 {
         plan.paste_binding,
         zed::parse_binding(&plan.paste_binding),
     );
+    println!(
+        "  handoff     : {} (new-thread: {} ({:?}))",
+        if plan.handoff { "new agent session" } else { "original sender" },
+        plan.new_thread_binding,
+        zed::parse_binding(&plan.new_thread_binding),
+    );
 
     let log = Log::new("check");
     println!("  log file   : {}", log.path().display());
@@ -642,15 +690,18 @@ mod tests {
         .unwrap();
         fs::write(
             dir.join("keymap.json"),
-            "[ { \"context\": \"Workspace\", \"bindings\": { \"ctrl-shift-,\": \"agent::ToggleFocus\" } } ]",
+            "[ { \"context\": \"Workspace\", \"bindings\": { \"ctrl-shift-,\": \"agent::ToggleFocus\" } }, \
+               { \"context\": \"AgentPanel > Terminal\", \"bindings\": { \"ctrl-n\": \"agent::NewThread\" } } ]",
         )
         .unwrap();
         let args = Args::parse_from(["zed-reload", "--config-dir", dir.to_str().unwrap()]);
         let plan = plan_inject(&args);
         assert_eq!(plan.mode, zed::EditorMode::Helix);
         assert!(plan.ctrl_enter);
+        assert!(!plan.handoff);
         assert_eq!(plan.toggle_binding, "ctrl-shift-,");
         assert_eq!(plan.paste_binding, "shift-r");
+        assert_eq!(plan.new_thread_binding, "ctrl-n");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -701,5 +752,28 @@ mod tests {
         // Normal mode: ctrl-v.
         let args = Args::parse_from(["zed-reload"]);
         assert_eq!(worker_keys(&args).paste, vec![VK_LCONTROL, b'V' as u16]);
+    }
+
+    #[test]
+    fn worker_keys_handoff_new_thread() {
+        // Handoff: the NewThread binding is pressed before the paste, so the
+        // message starts a fresh agent session.
+        let args = Args::parse_from(["zed-reload", "--handoff"]);
+        let keys = worker_keys(&args);
+        assert_eq!(keys.new_thread, vec![VK_LCONTROL, b'N' as u16]);
+
+        // Custom new-thread binding override is parsed.
+        let args = Args::parse_from([
+            "zed-reload",
+            "--handoff",
+            "--new-thread-keys",
+            "ctrl-shift-t",
+        ]);
+        assert_eq!(worker_keys(&args).new_thread, vec![VK_LCONTROL, VK_LSHIFT, b'T' as u16]);
+
+        // No handoff: nothing is pressed — the message goes to the original
+        // sender (plain send).
+        let args = Args::parse_from(["zed-reload"]);
+        assert!(worker_keys(&args).new_thread.is_empty());
     }
 }

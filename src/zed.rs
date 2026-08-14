@@ -253,6 +253,9 @@ pub struct UserConfig {
     /// Custom `editor::Paste` binding from keymap.json, if any — else the
     /// caller falls back to `EditorMode::default_paste_binding`.
     pub paste_binding: Option<String>,
+    /// Custom `agent::NewThread` binding from keymap.json, else the Zed
+    /// default `ctrl-n`.
+    pub new_thread_binding: String,
 }
 
 /// The directory Zed reads its config from: `--config-dir` override, else
@@ -360,6 +363,16 @@ fn toggle_binding_for(keymap: &str) -> String {
         .unwrap_or_else(|| "ctrl-shift-/".into())
 }
 
+/// Custom `agent::NewThread` binding from keymap.json, else the Zed
+/// default `ctrl-n`.  Later entries in the file win, matching Zed's
+/// keymap layering.
+fn new_thread_binding_for(keymap: &str) -> String {
+    keymap_bindings_for(keymap, "agent::NewThread")
+        .last()
+        .map(|(_, b)| b.clone())
+        .unwrap_or_else(|| "ctrl-n".into())
+}
+
 /// Custom `editor::Paste` binding from keymap.json, if any.
 ///
 /// The binding that matters is the one live in *Normal* mode, where the
@@ -402,6 +415,7 @@ pub fn load_config(override_dir: &Option<String>) -> UserConfig {
         ctrl_enter_to_send: ctrl_enter_to_send(&settings),
         toggle_binding: toggle_binding_for(&keymap),
         paste_binding: paste_binding_for(&keymap, mode),
+        new_thread_binding: new_thread_binding_for(&keymap),
     }
 }
 
@@ -789,6 +803,12 @@ mod tests {
     "bindings": {
       "win-j": "workspace::ToggleHelixMode"
     }
+  },
+  {
+    "context": "AgentPanel > Terminal",
+    "bindings": {
+      "ctrl-n": "agent::NewThread"
+    }
   }
 ]"#;
 
@@ -796,6 +816,17 @@ mod tests {
     fn toggle_binding_from_user_style_keymap() {
         assert_eq!(toggle_binding_for(USER_KEYMAP), "ctrl-shift-,");
         assert_eq!(toggle_binding_for("[]"), "ctrl-shift-/");
+    }
+
+    #[test]
+    fn new_thread_binding_from_user_style_keymap() {
+        // The user's real shape: NewThread bound in an AgentPanel context.
+        assert_eq!(new_thread_binding_for(USER_KEYMAP), "ctrl-n");
+        // A custom binding wins over the Zed default.
+        let custom = r#"[ { "context": "AgentPanel", "bindings": { "ctrl-shift-t": "agent::NewThread" } } ]"#;
+        assert_eq!(new_thread_binding_for(custom), "ctrl-shift-t");
+        // No binding: Zed default.
+        assert_eq!(new_thread_binding_for("[]"), "ctrl-n");
     }
 
     #[test]
